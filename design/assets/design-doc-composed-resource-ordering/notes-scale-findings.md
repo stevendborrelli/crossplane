@@ -42,6 +42,16 @@ The lesson for anyone repeating this: measure the provider before believing
 anything about the engine. A saturated provider and a slow graph look identical
 from the XR.
 
+The ordering e2e suite deliberately leaves provider-nop at its default
+`--max-reconcile-rate` of 1, so the suite runs against the provider as shipped.
+That has a cost worth knowing when reading its timings. On the 26-resource
+graph in findings 8 and 9 (`scale/manifests/platform-composition.yaml`), a
+NopResource took a median of 17s to report Ready against a `readyAfter` of 3s,
+and teardown took 174-197s. With `--max-reconcile-rate=10` the same resources
+were Ready in 3s and teardown took 21s, with every resource asked to delete
+within a second of its last dependent going. The slow teardowns were the
+provider's queue, not ordering.
+
 ## 2. Teardown hammering a resource that is already deleting
 
 `chain-50` wedged: 48 of 50 composed resources sat for half an hour with the XR
@@ -324,6 +334,90 @@ counters as the pod's totals, so the chain-100 rows above subtract the chain-50
 run; it now prints each run's change. Allowed and Dropped cannot be compared
 across the two builds, because exempt events are not counted. Layered and
 fanout shapes have not been measured with the exemption.
+
+## 8. A provider's burst defeats the exemption's rate limit
+
+On a platform-shaped graph of 26 NopResources in 9 waves
+(`scale/manifests/platform-composition.yaml`), creation took 155s with
+provider-nop at `--max-reconcile-rate=10`, against about 30s that the waves
+alone should take. Per-wave attribution showed most waves released within a
+second of their dependencies going Ready, and a few waiting 56-65s, the XR's
+poll interval. 125s of the run was waves waiting after their dependencies were
+already Ready.
+
+Logging every breaker decision showed the same thing at each stall:
+
+```
+decision=exempt   envoy-gateway rv=27739           Crossplane creates it; the exemption is spent
+exempt=no why=rate-limited  since-last=100µs .. 69ms
+decision=dropped  envoy-gateway rv=27822 .. 27826  the provider's first reconcile, all dropped
+```
+
+When provider-nop first reconciles a new resource it writes it four or five
+times within about 70ms: finalizer, external name, Synced, Ready=False,
+Ready=True. The exemption lets each source wake an XR at most once every two
+seconds, so the first of those events spent the slot and the last, the one
+that releases the wave, was rate-limited. With the breaker open it was then
+dropped, and nothing else woke the XR until its next poll. The chains in
+finding 7 were ConfigMaps, which no provider writes, so they had no burst to
+lose an event in.
+
+The fix (`1374c4e58`) keeps the rate limit but stops it losing events. An
+exemption now returns a verdict that can ask for a held back event to be
+delivered after a delay, and the rate limit asks for a wake-up when the
+source's interval ends. That wake-up reads whatever the source has become by
+then, so it doesn't depend on how a function judges readiness. Delivering later
+takes the work queue, so with ordering on, the composed resource watch uses an
+event handler built by the breaker
+(`internal/circuit/mapfunc.go`, `NewEventHandler`) in place of
+`EnqueueRequestsFromMapFunc`. The queue keeps one delayed wake-up per XR
+however many are asked for.
+
+Same graph, same cluster, breaker at its shipped defaults:
+
+| provider-nop rate | Build | Waiting after deps Ready | All 26 Ready | XR Ready | Teardown |
+| --- | --- | --- | --- | --- | --- |
+| 10 | before (`v2.5.0-ordering.6`) | 125s | 155s | 216s | 22s |
+| 10 | with the fix | 4s | 34s | 34s | 21s |
+| 1 (default) | before | 347s* | 277-341s | 325s | 174-197s |
+| 1 (default) | with the fix | 28s | 185s | 216s | 194s |
+
+\* Measured with #7658 applied (finding 9), which doesn't change it. The other
+"before" figures at the default rate span runs with and without #7658.
+
+At the provider's default rate the fix removes the waiting, and what's left is
+the provider's queue (finding 1).
+
+Two caveats. One run per row, on kind. And the XR's own Ready condition can
+still lag its composed resources: once nothing is pending, no event is exempt,
+so with the breaker open the event that makes the last resource Ready can be
+dropped like any other. That's crossplane/crossplane#7703, and it isn't
+specific to ordering.
+
+## 9. The XR's status flip-flopping (crossplane/crossplane#7062)
+
+On some runs of the same graph the XR was written 62 times in its first 30
+seconds, its Ready and Synced conditions flipping between the current
+generation's values and the previous one's 33 times. Every write is a watch
+event on the XR, so the breaker opened about 4s in with the XR itself as
+`triggered-by`. Debug logs showed the composer's decisions identical across
+consecutive reconciles; only the written status alternated.
+
+This is an open upstream bug, #7062, reported so far only on GKE. A reconcile
+writes the XR's status twice: the composer's server-side apply, which
+re-applies the conditions it read at the start of the reconcile, then the
+reconciler's update. The first write's event triggers the next reconcile,
+which can start before the informer has seen the second, and re-applies the
+older conditions. It needs the XR's status to change on back-to-back
+reconciles, which ordering does on every wave, so ordering makes it far easier
+to hit. With ordering off the same composition didn't loop.
+
+It's intermittent: across runs without a fix it ranged from no flips to 33.
+crossplane/crossplane#7658, which makes server-side apply the only way status
+is written, removed it in every run: 30-49 writes in the first 30s and no
+flips. It doesn't change the timings in finding 8, because the burst bug
+dominates them, and the ordering prototype doesn't depend on it. It's an
+upstream fix to track, not one to carry here.
 
 ## Results
 
