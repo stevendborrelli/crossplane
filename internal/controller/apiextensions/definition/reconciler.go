@@ -606,12 +606,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if realtime {
 		// With ordering on, the events that release the next wave get past
 		// the breaker, so a deep graph doesn't wait for the half-open probe
-		// once the breaker opens.
-		var mo []circuit.MapFuncOption
+		// once the breaker opens. That takes an event handler rather than a
+		// map function, so an exempt source's held back events can be
+		// delivered later rather than dropped.
+		h := handler.EnqueueRequestsFromMapFunc(circuit.NewMapFunc(DependantsMapFunc(tracker), cb))
 		if r.options.Features.Enabled(features.EnableAlphaComposedResourceOrdering) {
-			mo = append(mo, circuit.WithExemption(NewPendingDependencyExemption(r.engine.GetCached(), gvk)))
+			h = circuit.NewEventHandler(DependantsMapFunc(tracker), cb, circuit.WithExemption(NewPendingDependencyExemption(r.engine.GetCached(), gvk)))
 		}
-		h := handler.EnqueueRequestsFromMapFunc(circuit.NewMapFunc(DependantsMapFunc(tracker), cb, mo...))
 		ro = append(ro,
 			composite.WithWatchStarter(controllerName, h, r.engine, tracker),
 			composite.WithPollInterval(0), // Disable polling.

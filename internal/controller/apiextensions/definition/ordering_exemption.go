@@ -56,6 +56,14 @@ const dependencyExemptionInterval = 2 * time.Second
 // dependencyExemptionInterval, so a dependency that flaps without ever
 // becoming ready can't become an unmetered hot loop.
 //
+// An event held back by that limit isn't lost. Its verdict asks for the XR to
+// be woken when the source's interval ends, which reads whatever the source
+// has become by then. That matters because a provider writes a new resource
+// in a burst - finalizer, annotations, Synced, then Ready - a few
+// milliseconds apart. The first event of the burst takes the source's slot,
+// and the one that releases the wave is the last. Dropped outright, it would
+// leave the wave waiting for the XR's next poll.
+//
 // Legacy XRs don't report pending resources, so nothing about them is exempt.
 func NewPendingDependencyExemption(c client.Reader, gvk schema.GroupVersionKind) circuit.Exemption {
 	var (
@@ -63,20 +71,20 @@ func NewPendingDependencyExemption(c client.Reader, gvk schema.GroupVersionKind)
 		last = map[string]time.Time{}
 	)
 
-	return func(ctx context.Context, obj client.Object, target types.NamespacedName) bool {
+	return func(ctx context.Context, obj client.Object, target types.NamespacedName) circuit.Verdict {
 		name := obj.GetAnnotations()[annotationCompositionResourceName]
 		if name == "" {
-			return false
+			return circuit.Verdict{}
 		}
 
 		xr := &kunstructured.Unstructured{}
 		xr.SetGroupVersionKind(gvk)
 		if err := c.Get(ctx, target, xr); err != nil {
-			return false
+			return circuit.Verdict{}
 		}
 
 		if !pendingDependsOn(xr, name) {
-			return false
+			return circuit.Verdict{}
 		}
 
 		key := target.String() + "/" + string(obj.GetUID())
@@ -85,8 +93,8 @@ func NewPendingDependencyExemption(c client.Reader, gvk schema.GroupVersionKind)
 		mu.Lock()
 		defer mu.Unlock()
 
-		if now.Sub(last[key]) < dependencyExemptionInterval {
-			return false
+		if since := now.Sub(last[key]); since < dependencyExemptionInterval {
+			return circuit.Verdict{WakeAfter: dependencyExemptionInterval - since}
 		}
 		last[key] = now
 
@@ -98,7 +106,7 @@ func NewPendingDependencyExemption(c client.Reader, gvk schema.GroupVersionKind)
 			}
 		}
 
-		return true
+		return circuit.Verdict{Exempt: true}
 	}
 }
 
