@@ -17,7 +17,7 @@
     }:
     let
       # Set by CI to override the auto-generated dev version.
-      buildVersion = null;
+      buildVersion = "v2.6.0-ordering.0";
 
       # Platforms we build Go binaries for.
       goPlatforms = [
